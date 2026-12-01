@@ -7,6 +7,7 @@ import re
 import signal
 import time
 import traceback
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import firebase_admin
@@ -35,15 +36,22 @@ RETRY_AFTER = 10 * 60              # আটকে গেলে একই giveawa
 KEEP_WON = 7 * 24 * 3600
 STAGGER_MAX = 4 * 60               # আইডিগুলোর join শুরুর এলোমেলো দেরি
 SHARED_KEEP = 3 * 24 * 3600
+LIST_MAX = 20
 
 SECTIONS = ("giveaways", "channels", "last_ids", "stats", "meta")
 FATAL = (errors.AuthKeyUnregisteredError, errors.AuthKeyDuplicatedError,
          errors.SessionRevokedError, errors.SessionExpiredError,
          errors.UserDeactivatedError, errors.UserDeactivatedBanError)
+ICONS = {"pending": "⏳", "joined": "✅", "failed": "❌", "skipped": "⏭",
+         "missed": "⚠️", "won": "🏆", "lost": "✅", "cancelled": "🚫", "unknown": "❔"}
 
 accounts = []
+tasks = {}
 shared = {}
 shared_root = None
+config_root = None
+config = {"sessions": {}, "removed": {}}
+settings = {"api_id": 0, "api_hash": "", "channels": []}
 
 
 def now():
@@ -78,7 +86,28 @@ def stagger(until):
     return now() + int(random.uniform(0, window))
 
 
-def session_specs():
+def order(name):
+    return int(re.sub(r"\D", "", name) or 0)
+
+
+def norm(name):
+    name = name.strip().lower()
+    return f"session{name}" if name.isdigit() else name
+
+
+def find(name):
+    name = norm(name)
+    return next((a for a in accounts if a.name == name), None)
+
+
+def next_name():
+    used = [int(m.group(1))
+            for n in (*(a.name for a in accounts), *config["sessions"], *config["removed"])
+            if (m := re.fullmatch(r"session(\d+)", n))]
+    return f"session{max(used, default=0) + 1}"
+
+
+def env_sessions():
     sessions = {int(m.group(1)): v.strip() for k, v in os.environ.items()
                 if (m := re.fullmatch(r"SESSION(\d+)", k)) and v.strip()}
     if 1 not in sessions and os.environ.get("SESSION_STRING", "").strip():
@@ -86,12 +115,34 @@ def session_specs():
     return [(f"session{n}", sessions[n]) for n in sorted(sessions)]
 
 
+def build_specs():
+    found, names, seen = [], set(), set()
+    for name, session in env_sessions() + list(config["sessions"].items()):
+        if name in config["removed"] or name in names or session in seen:
+            continue
+        found.append((name, session))
+        names.add(name)
+        seen.add(session)
+    return sorted(found, key=lambda x: order(x[0]))
+
+
+async def fb_set(ref, value):
+    try:
+        await asyncio.to_thread(ref.set, value)
+    except Exception as e:
+        print("Firebase সেইভ হয়নি:", type(e).__name__, e)
+
+
+async def fb_delete(ref):
+    try:
+        await asyncio.to_thread(ref.delete)
+    except Exception as e:
+        print("Firebase থেকে মুছতে পারেনি:", type(e).__name__, e)
+
+
 async def publish(key, entry):
     shared[key] = entry
-    try:
-        await asyncio.to_thread(shared_root.child(key).set, entry)
-    except Exception as e:
-        print("shared সেইভ হয়নি:", type(e).__name__, e)
+    await fb_set(shared_root.child(key), entry)
 
 
 async def share(acc, key, r, skip=False):
@@ -109,10 +160,7 @@ async def prune_shared():
     for key, s in list(shared.items()):
         if s.get("until", 0) < now() - SHARED_KEEP:
             shared.pop(key, None)
-            try:
-                await asyncio.to_thread(shared_root.child(key).delete)
-            except Exception as e:
-                print("shared মুছতে পারেনি:", type(e).__name__, e)
+            await fb_delete(shared_root.child(key))
 
 
 async def deliver(target, text, pin):
@@ -134,21 +182,29 @@ async def deliver(target, text, pin):
 
 
 async def post_notice(acc, text, pin=False):
-    """সব মেসেজ প্রথম চালু আইডির Saved Messages এ যায়, সেটা না পারলে নিজের আইডিতে"""
-    alive = [a for a in accounts if not a.dead]
-    if acc is not None and len(accounts) > 1:
-        text = f"<b>[{acc.name}]</b> {text}"
-    targets = alive[:1]
-    if acc is not None and not acc.dead and acc not in targets:
-        targets.append(acc)
-    for target in targets:
-        if await deliver(target, text, pin):
-            return
+    """প্রতি আইডির মেসেজ তার নিজের Saved Messages এ যায়; acc না থাকলে বা নষ্ট হলে সব চালু আইডিতে"""
+    if acc is not None and not acc.dead:
+        await deliver(acc, text, pin)
+        return
+    for target in [a for a in accounts if not a.dead]:
+        await deliver(target, text, pin)
+
+
+async def reply(event, text):
+    while text:
+        if len(text) <= 3800:
+            chunk, text = text, ""
+        else:
+            cut = text.rfind("\n", 0, 3800)
+            cut = cut if cut > 0 else 3800
+            chunk, text = text[:cut], text[cut:].lstrip("\n")
+        await event.respond(chunk, parse_mode="html", link_preview=False)
 
 
 class Account:
     def __init__(self, name, session, api_id, api_hash):
         self.name = name
+        self.session = session
         self.client = TelegramClient(StringSession(session), api_id, api_hash,
                                      flood_sleep_threshold=0)
         self.root = db.reference(f"giveaway_bot/accounts/{name}")
@@ -157,6 +213,13 @@ class Account:
         self.member_ids = set()
         self.me_info = {"premium": False, "channel_count": 0}
         self.dead = False
+        self.my_id = 0
+        self.display = ""
+        self.scanned_at = None
+
+    @property
+    def paused(self):
+        return bool(self.state["meta"].get("paused"))
 
     async def load(self, migrate):
         stored = await asyncio.to_thread(self.root.get) or {}
@@ -175,7 +238,12 @@ class Account:
     async def connect(self):
         try:
             await self.client.connect()
-            return await self.client.is_user_authorized()
+            if not await self.client.is_user_authorized():
+                return False
+            me = await self.client.get_me()
+            self.my_id = me.id
+            self.display = me.first_name or ""
+            return True
         except Exception as e:
             print(f"[{self.name}] চালু করা যায়নি:", type(e).__name__, e)
             return False
@@ -185,10 +253,7 @@ class Account:
 
     async def save(self, section, key, value):
         self.state[section][key] = value
-        try:
-            await asyncio.to_thread(self.root.child(section).child(key).set, value)
-        except Exception as e:
-            print(f"[{self.name}] Firebase সেইভ হয়নি:", type(e).__name__, e)
+        await fb_set(self.root.child(section).child(key), value)
 
     async def bump(self, name):
         day = dict(self.state["stats"].get(today(), {}))
@@ -207,12 +272,39 @@ class Account:
     def blocked(self):
         return now() < self.state["meta"].get("flood_until", 0)
 
+    def counts(self):
+        c = Counter(r["status"] for r in self.state["giveaways"].values())
+        c["participated"] = sum(c[s] for s in ("joined", "won", "lost", "cancelled", "unknown"))
+        c["ended"] = sum(c[s] for s in ("won", "lost", "cancelled"))
+        return c
+
+    def problems(self):
+        out = []
+        if not self.client.is_connected():
+            out.append("সংযোগ নেই")
+        until = self.state["meta"].get("flood_until", 0)
+        if until > now():
+            out.append(f"flood, {fmt(until)} পর্যন্ত বন্ধ")
+        if self.scanned_at and now() - self.scanned_at > SCAN_EVERY * 2 + 900:
+            out.append("অনেকক্ষণ স্ক্যান হয়নি")
+        if self.me_info["channel_count"] >= self.limit():
+            out.append("চ্যানেল সীমা ভরা")
+        return out
+
     def link_of(self, channel_id, names=None):
         c = self.state["channels"].get(ck(channel_id)) or (names or {}).get(ck(channel_id)) or {}
         title = html.escape(c.get("title") or str(channel_id))
         if c.get("username"):
             return f'<a href="https://t.me/{c["username"]}">{title}</a>'
         return f"{title} (private)"
+
+    def post_link(self, r):
+        """giveaway এর আসল পোস্টের লিংক"""
+        source, msg_id = r["source"], r["msg_id"]
+        c = self.state["channels"].get(ck(source)) or (r.get("names") or {}).get(ck(source)) or {}
+        if c.get("username"):
+            return f"https://t.me/{c['username']}/{msg_id}"
+        return f"https://t.me/c/{source}/{msg_id}"
 
     def title_of(self, channel_id, r):
         c = (self.state["channels"].get(ck(channel_id))
@@ -344,8 +436,11 @@ class Account:
         if g.countries_iso2 and MY_COUNTRY not in g.countries_iso2:
             record["status"] = "skipped"
             await self.save("giveaways", key, record)
-            if await share(self, key, record, skip=True):
-                await self.notify(self.report(record, "❌ join করা হয়নি: বাংলাদেশের জন্য না"))
+            await share(self, key, record, skip=True)
+            await self.notify(self.report(record, "❌ join করা হয়নি: বাংলাদেশের জন্য না"))
+            return
+        if self.paused:
+            await share(self, key, record)   # বন্ধ থাকলেও বাকি আইডি যেন পায়
             return
         await self.save("giveaways", key, record)
         await share(self, key, record)
@@ -353,6 +448,8 @@ class Account:
 
     async def adopt(self):
         """অন্য আইডির পাওয়া giveaway নিজের তালিকায় তুলে নেয়"""
+        if self.paused:
+            return
         for key, s in list(shared.items()):
             if key in self.state["giveaways"] or s.get("skip") or s["until"] <= now():
                 continue
@@ -377,7 +474,8 @@ class Account:
                 f"পোস্ট পাওয়া গেছে: {self.link_of(found_in, names)}\n"
                 f"Prize: {html.escape(r['prize'])}\n"
                 f"Winner সংখ্যা: {r['winners']}\n"
-                f"শেষ হবে: {fmt(r['until'])}\n\n"
+                f"শেষ হবে: {fmt(r['until'])}\n"
+                f"🔗 Giveaway লিংক: {self.post_link(r)}\n\n"
                 f"চ্যানেল:\n{channels}")
 
     async def giveaway_info(self, r):
@@ -434,6 +532,8 @@ class Account:
         await self.save("giveaways", key, r)
         if status in ("joined", "failed", "missed"):
             await self.bump("g_" + status)
+        if status == "joined":
+            await self.save("meta", "last_join", now())
         await self.notify(self.report(r, headline))
 
     async def postpone(self, key, r, note):
@@ -538,7 +638,8 @@ class Account:
                 raise
             except Exception:
                 traceback.print_exc()
-            if not self.blocked() and now() >= self.state["meta"].get("next_join", 0):
+            if (not self.paused and not self.blocked()
+                    and now() >= self.state["meta"].get("next_join", 0)):
                 chosen = self.pick()
                 if chosen:
                     try:
@@ -684,6 +785,7 @@ class Account:
             except Exception as e:
                 print(f"[{self.name}] scan সমস্যা:", chat.id, type(e).__name__, e)
             await asyncio.sleep(2)
+        self.scanned_at = now()
         print(f"[{self.name}] scan শেষ: {len(dialogs)} চ্যানেল-গ্রুপ, অপেক্ষায় {len(self.pending())}")
 
     async def daily_report(self):
@@ -739,6 +841,9 @@ class Account:
     def from_main(self, event):
         return event.chat_id in {utils.get_peer_id(PeerChannel(i)) for i in self.main_ids}
 
+    def in_saved(self, event):
+        return event.chat_id == self.my_id and (event.raw_text or "").startswith("/")
+
     async def on_post(self, event):
         chat = await event.get_chat()
         if isinstance(chat, Channel):
@@ -747,34 +852,294 @@ class Account:
             except errors.FloodWaitError as e:
                 await self.flood(e.seconds)
 
+    async def on_command(self, event):
+        try:
+            await handle_command(self, event)
+        except Exception as e:
+            traceback.print_exc()
+            try:
+                await event.respond(f"⚠️ কমান্ডে সমস্যা: {type(e).__name__}")
+            except Exception:
+                pass
+
     async def work(self, names):
         self.client.add_event_handler(self.on_post, events.NewMessage(func=self.from_main))
+        self.client.add_event_handler(
+            self.on_command, events.NewMessage(outgoing=True, func=self.in_saved))
+        await self.notify(f"🟢 Giveaway bot চালু হয়েছে\nআইডি: {self.name}\n"
+                          f"কমান্ড দেখতে /command লিখুন")
 
         async def scan_job():
             await self.ensure_main(names)
             await self.scan()
 
         await self.every_once(scan_job)
-        tasks = [asyncio.create_task(c) for c in (
+        jobs = [
             self.join_loop(), self.every(600, self.check_results),
             self.every(600, self.leave_old), self.every(120, self.adopt),
-            self.every(60, self.daily_report), self.delayed_scan(scan_job), self.watch())]
+            self.every(60, self.daily_report), self.delayed_scan(scan_job), self.watch()]
+        running = [asyncio.create_task(c) for c in jobs]
         try:
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*running)
         finally:
-            for task in tasks:
+            for task in running:
                 task.cancel()
 
 
-async def run_account(acc, names, delay):
+async def safe_disconnect(acc):
+    try:
+        await acc.client.disconnect()
+    except Exception:
+        pass
+
+
+async def run_account(acc, delay):
     await asyncio.sleep(delay)
     try:
-        await acc.work(names)
+        await acc.work(settings["channels"])
     except FATAL as e:
         acc.dead = True
         print(f"[{acc.name}] বন্ধ:", type(e).__name__)
-        await post_notice(acc, f"⛔ এই আইডি বন্ধ হয়ে গেছে ({type(e).__name__})\n"
-                               f"নতুন session বানিয়ে env এ দিন।")
+        await post_notice(None, f"⛔ {acc.name} বন্ধ হয়ে গেছে ({type(e).__name__})\n"
+                                f"নতুন session দিয়ে /SessionAdd করুন।")
+
+
+async def start_account(name, session, delay=0.0, migrate=False):
+    acc = Account(name, session, settings["api_id"], settings["api_hash"])
+    await acc.load(migrate)
+    if not await acc.connect():
+        await safe_disconnect(acc)
+        return None, "session কাজ করছে না (ভুল, বাতিল বা সংযোগ সমস্যা)"
+    twin = next((a for a in accounts if a.my_id == acc.my_id), None)
+    if twin:
+        await safe_disconnect(acc)
+        return None, f"এই অ্যাকাউন্ট আগে থেকেই চালু আছে ({twin.name})"
+    accounts.append(acc)
+    tasks[name] = asyncio.create_task(run_account(acc, delay))
+    return acc, ""
+
+
+async def stop_account(name):
+    task = tasks.pop(name, None)
+    acc = find(name)
+    if task:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    if acc:
+        accounts.remove(acc)
+        await safe_disconnect(acc)
+
+
+COMMAND_HELP = (
+    "📋 <b>কমান্ড তালিকা</b>\n\n"
+    "/status — সব আইডির অবস্থা, join, win, অপেক্ষায় কত\n"
+    "/list — এখন চলমান giveaway\n"
+    "/pause session2 — ওই আইডির নতুন join বন্ধ\n"
+    "/resume session2 — আবার চালু\n"
+    "/SessionAdd session_string — নতুন আইডি যোগ\n"
+    "/SessionAdd নাম session_string — নাম দিয়ে যোগ\n"
+    "/SessionRemove session2 — আইডি সরানো\n"
+    "/command — এই তালিকা")
+
+
+async def cmd_help(acc, event, args):
+    await reply(event, COMMAND_HELP)
+
+
+async def cmd_status(acc, event, args):
+    live = [a for a in accounts if not a.dead]
+    running = [a for a in live if not a.paused]
+    paused = [a for a in live if a.paused]
+    dead = [a for a in accounts if a.dead]
+    total, day = Counter(), Counter()
+    for a in accounts:
+        total.update(a.counts())
+        day.update(a.state["stats"].get(today(), {}))
+    issues = [f"{a.name}: {p}" for a in live for p in a.problems()]
+    issues += [f"{a.name}: session নষ্ট বা ban" for a in dead]
+    lines = [
+        f"📊 <b>Status</b> · {fmt(now())}", "",
+        f"আইডি: মোট {len(accounts)} · 🟢 চালু {len(running)} · ⏸ বন্ধ {len(paused)}"
+        f" · ⛔ নষ্ট {len(dead)}",
+        "সব ঠিক আছে ✅" if not issues else "⚠️ " + "; ".join(issues), "",
+        "<b>সব আইডি মিলিয়ে</b>",
+        f"Join হয়েছে: {total['participated']}",
+        f"শেষ হয়েছে: {total['ended']} (🏆 Win {total['won']} · জিতিনি {total['lost']}"
+        f" · বাতিল {total['cancelled']})",
+        f"ফলাফলের অপেক্ষায়: {total['joined']}",
+        f"join এর অপেক্ষায়: {total['pending']}",
+        f"ব্যর্থ {total['failed']} · মিস {total['missed']} · বাদ {total['skipped']}",
+        f"আজ: join {day['g_joined']} · win {day['won']}"]
+    for a in accounts:
+        c, d = a.counts(), a.state["stats"].get(today(), {})
+        problems = a.problems()
+        if a.dead:
+            icon, state = "⛔", "session নষ্ট বা ban"
+        elif a.paused:
+            icon, state = "⏸", "বন্ধ রাখা হয়েছে"
+        elif problems:
+            icon, state = "⚠️", "; ".join(problems)
+        else:
+            icon, state = "🟢", "ঠিক আছে"
+        scan = fmt(a.scanned_at) if a.scanned_at else "প্রথম স্ক্যান চলছে"
+        last = a.state["meta"].get("last_join")
+        lines += [
+            "", f"{icon} <b>{a.name}</b> {html.escape(a.display)}",
+            f"অবস্থা: {state}",
+            f"স্ক্যান: {scan} · চ্যানেল {a.me_info['channel_count']}/{a.limit()}",
+            f"Join {c['participated']} · শেষ {c['ended']} · Win {c['won']} · জিতিনি {c['lost']}",
+            f"অপেক্ষায়: join {c['pending']} · ফলাফল {c['joined']}",
+            f"আজ: join {d.get('g_joined', 0)} · win {d.get('won', 0)}",
+            f"শেষ join: {fmt(last) if last else '—'}"]
+    await reply(event, "\n".join(lines))
+
+
+async def cmd_list(acc, event, args):
+    rows = {}
+    for a in accounts:
+        for key, r in a.state["giveaways"].items():
+            if r["until"] > now():
+                row = rows.setdefault(key, {"r": r, "by": {}, "acc": a})
+                row["by"][a.name] = r["status"]
+    waiting = sum(1 for a in accounts for r in a.state["giveaways"].values()
+                  if r["status"] == "joined" and r["until"] <= now())
+    items = sorted(rows.values(), key=lambda x: x["r"]["until"])
+    if not items:
+        lines = ["এখন কোনো চলমান giveaway নেই"]
+    else:
+        lines = [f"🎁 <b>চলমান giveaway: {len(items)}টা</b>", ""]
+        for n, row in enumerate(items[:LIST_MAX], 1):
+            r = row["r"]
+            states = " · ".join(f"{a.name} {ICONS.get(row['by'].get(a.name), '—')}"
+                                for a in accounts)
+            lines += [f"{n}. <b>{html.escape(r['prize'])}</b> · Winner {r['winners']}",
+                      f"   শেষ: {fmt(r['until'])}", f"   {states}",
+                      f"   🔗 {row['acc'].post_link(r)}"]
+        if len(items) > LIST_MAX:
+            lines.append(f"…আরও {len(items) - LIST_MAX}টা")
+        lines += ["", "⏳ অপেক্ষায় · ✅ join হয়েছে · ❌ ব্যর্থ · ⏭ বাদ · — এই আইডিতে নেই"]
+    lines += ["", f"শেষ হয়েছে, ফলাফলের অপেক্ষায়: {waiting}"]
+    await reply(event, "\n".join(lines))
+
+
+async def toggle(event, args, pause):
+    word = "/pause" if pause else "/resume"
+    if not args:
+        await reply(event, f"কোন আইডি? উদাহরণ: {word} session2\n"
+                           f"আইডি: {', '.join(a.name for a in accounts)}")
+        return
+    lines = []
+    for arg in args:
+        target = find(arg)
+        if target is None:
+            lines.append(f"❌ {html.escape(arg)}: এই নামে আইডি নেই")
+        elif target.dead:
+            lines.append(f"⛔ {target.name}: session নষ্ট, আগে নতুন session দিন")
+        elif target.paused == pause:
+            lines.append(f"ℹ️ {target.name}: আগে থেকেই {'বন্ধ' if pause else 'চালু'} আছে")
+        else:
+            await target.save("meta", "paused", pause)
+            lines.append(f"⏸ {target.name} বন্ধ করা হয়েছে, নতুন giveaway তে join করবে না"
+                         if pause else f"▶️ {target.name} আবার চালু হয়েছে")
+    await reply(event, "\n".join(lines))
+
+
+async def cmd_pause(acc, event, args):
+    await toggle(event, args, True)
+
+
+async def cmd_resume(acc, event, args):
+    await toggle(event, args, False)
+
+
+async def cmd_session_add(acc, event, args):
+    try:
+        await event.delete()
+        note = ""
+    except Exception:
+        note = "\n⚠️ session string এর মেসেজটা নিজে মুছে দিন।"
+    if len(args) not in (1, 2):
+        await reply(event, "ব্যবহার: /SessionAdd session_string\n"
+                           "নাম দিতে: /SessionAdd নাম session_string" + note)
+        return
+    session = args[-1]
+    name = norm(args[0]) if len(args) == 2 else next_name()
+    if not re.fullmatch(r"[A-Za-z0-9+/=_-]{50,}", session):
+        await reply(event, "❌ session string ঠিক না, পুরোটা কপি করে দিন" + note)
+        return
+    if not re.fullmatch(r"[a-z0-9_]{1,20}", name):
+        await reply(event, "❌ নামে শুধু ইংরেজি ছোট অক্ষর, সংখ্যা আর _ চলবে" + note)
+        return
+    existing = find(name)
+    if existing and not existing.dead:
+        await reply(event, f"❌ {name} নামে আইডি আগে থেকেই আছে" + note)
+        return
+    same = next((a for a in accounts if a.session == session and not a.dead), None)
+    if same:
+        await reply(event, f"❌ এই session আগে থেকেই চালু আছে ({same.name})" + note)
+        return
+    if existing:
+        await stop_account(name)
+    new, error = await start_account(name, session, delay=random.uniform(3, 10))
+    if new is None:
+        await reply(event, f"❌ {error}" + note)
+        return
+    config["sessions"][name] = session
+    await fb_set(config_root.child("sessions").child(name), session)
+    if config["removed"].pop(name, None) is not None:
+        await fb_delete(config_root.child("removed").child(name))
+    await reply(event, f"✅ <b>{name}</b> যোগ হয়েছে ({html.escape(new.display)})\n"
+                       f"প্রথম স্ক্যান শেষ হলে join শুরু করবে। /status দিয়ে দেখুন।" + note)
+
+
+async def cmd_session_remove(acc, event, args):
+    if not args:
+        await reply(event, "ব্যবহার: /SessionRemove session2\n"
+                           f"আইডি: {', '.join(a.name for a in accounts)}")
+        return
+    name = norm(args[0])
+    target = find(name)
+    in_config = name in config["sessions"]
+    if not target and not in_config:
+        await reply(event, f"❌ {html.escape(name)} নামে আইডি নেই")
+        return
+    others = [a for a in accounts if a is not target and not a.dead]
+    if target and not target.dead and not others:
+        await reply(event, "❌ শেষ চালু আইডিটা সরানো যাবে না")
+        return
+    if len(args) < 2 or args[1].lower() not in ("yes", "y", "confirm"):
+        await reply(event, f"⚠️ {name} সরাতে নিশ্চিত করুন:\n/SessionRemove {name} yes")
+        return
+    extra = ""
+    if in_config:
+        config["sessions"].pop(name, None)
+        await fb_delete(config_root.child("sessions").child(name))
+    else:
+        config["removed"][name] = True
+        await fb_set(config_root.child("removed").child(name), True)
+        extra = f"\nRender এর env এ {name.upper()} আছে, চাইলে ওখান থেকেও মুছে দিন।"
+    await reply(event, f"🗑 {name} সরানো হয়েছে। এই আইডি যেসব চ্যানেলে ঢুকেছিল সেখান থেকে "
+                       f"আর বের হবে না।" + extra)
+    if target:
+        await stop_account(name)
+
+
+COMMANDS = {
+    "command": cmd_help, "help": cmd_help, "status": cmd_status, "list": cmd_list,
+    "pause": cmd_pause, "resume": cmd_resume,
+    "sessionadd": cmd_session_add, "sessionremove": cmd_session_remove,
+}
+
+
+async def handle_command(acc, event):
+    parts = (event.raw_text or "").split()
+    if not parts:
+        return
+    handler = COMMANDS.get(parts[0][1:].split("@")[0].lower())
+    if handler is None:
+        await reply(event, "অজানা কমান্ড। সব কমান্ড দেখতে /command লিখুন।")
+        return
+    await handler(acc, event, parts[1:])
 
 
 async def health(reader, writer):
@@ -785,7 +1150,7 @@ async def health(reader, writer):
 
 
 async def main():
-    global shared_root
+    global shared_root, config_root
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
@@ -798,60 +1163,58 @@ async def main():
     except asyncio.TimeoutError:
         pass
 
-    specs = session_specs()
-    if not specs:
-        raise SystemExit("SESSION1 (বা SESSION_STRING) পাওয়া যায়নি")
-
     firebase_admin.initialize_app(
         credentials.Certificate(json.loads(os.environ["FIREBASE_CREDENTIALS"])),
         {"databaseURL": os.environ["FIREBASE_DB_URL"]})
     shared_root = db.reference("giveaway_bot/shared/giveaways")
+    config_root = db.reference("giveaway_bot/config")
     shared.update(await asyncio.to_thread(shared_root.get) or {})
+    stored = await asyncio.to_thread(config_root.get) or {}
+    config["sessions"] = dict(stored.get("sessions") or {})
+    config["removed"] = dict(stored.get("removed") or {})
 
-    api_id, api_hash = int(os.environ["API_ID"]), os.environ["API_HASH"]
+    settings["api_id"] = int(os.environ["API_ID"])
+    settings["api_hash"] = os.environ["API_HASH"]
+    settings["channels"] = [
+        n.strip().rstrip("/").split("/")[-1].lstrip("@")
+        for n in os.environ.get("MAIN_CHANNELS", DEFAULT_CHANNELS).split(",") if n.strip()]
+
+    specs = build_specs()
+    if not specs:
+        raise SystemExit("SESSION1 (বা SESSION_STRING) পাওয়া যায়নি")
     bad = []
     for index, (name, session) in enumerate(specs):
-        acc = Account(name, session, api_id, api_hash)
-        await acc.load(migrate=index == 0)
-        if await acc.connect():
-            accounts.append(acc)
-        else:
-            bad.append(name)
-            try:
-                await acc.client.disconnect()
-            except Exception:
-                pass
+        acc, error = await start_account(
+            name, session, delay=index * random.uniform(20, 60), migrate=index == 0)
+        if acc is None:
+            bad.append(f"{name}: {error}")
     if not accounts:
         raise SystemExit("কোনো SESSION চালু নেই, make_session.py দিয়ে নতুন করে বানান")
 
-    names = [n.strip().rstrip("/").split("/")[-1].lstrip("@")
-             for n in os.environ.get("MAIN_CHANNELS", DEFAULT_CHANNELS).split(",") if n.strip()]
-    for name in bad:
-        await post_notice(None, f"⚠️ {name} চালু করা যায়নি (session বাতিল বা সংযোগ সমস্যা)")
-    await post_notice(None, "🟢 Giveaway bot চালু হয়েছে\nআইডি: " + ", ".join(a.name for a in accounts))
+    for line in bad:
+        await post_notice(None, f"⚠️ চালু করা যায়নি: {html.escape(line)}")
 
-    tasks = [asyncio.create_task(run_account(a, names, i * random.uniform(20, 60)))
-             for i, a in enumerate(accounts)]
-    stopper = asyncio.create_task(stop.wait())
-    running, crashed = set(tasks), False
-    while running and not stop.is_set() and not crashed:
-        done, _ = await asyncio.wait(running | {stopper}, return_when=asyncio.FIRST_COMPLETED)
-        for task in done - {stopper}:
-            running.discard(task)
-            error = task.exception()
-            if error:
+    crashed = False
+    while not stop.is_set() and not crashed:
+        try:
+            await asyncio.wait_for(stop.wait(), 5)
+        except asyncio.TimeoutError:
+            pass
+        for task in list(tasks.values()):
+            if task.done() and not task.cancelled() and task.exception():
+                error = task.exception()
                 crashed = True
                 print("bot বন্ধ হওয়ার কারণ:")
                 traceback.print_exception(type(error), error, error.__traceback__)
+        if not any(not a.dead for a in accounts):
+            crashed = True
 
-    for task in (*running, stopper):
+    pending_tasks = list(tasks.values())
+    for task in pending_tasks:
         task.cancel()
-    await asyncio.gather(*running, return_exceptions=True)
-    for acc in accounts:
-        try:
-            await acc.client.disconnect()
-        except Exception:
-            pass
+    await asyncio.gather(*pending_tasks, return_exceptions=True)
+    for acc in list(accounts):
+        await safe_disconnect(acc)
     if not stop.is_set():
         raise SystemExit(1)   # Render আবার চালু করবে
 

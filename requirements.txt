@@ -1,0 +1,2 @@
+telethon>=1.40,<2
+firebase-admin>=6,<8
